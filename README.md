@@ -4,17 +4,35 @@ A post-quantum [IOTA Account Abstraction (AA)](https://docs.iota.org/developer/a
 
 ## Overview
 
-This project provides two components:
+This project provides:
 
-1. **Move Authenticator** (`sources/`) — An on-chain IOTA AA module that verifies SLH-DSA signatures against the transaction digest.
-2. **Rust CLI** (`cli/`) — An off-chain tool for generating keypairs and signing transaction digests.
+1. **Move Authenticator** (`sources/`) — An on-chain module that creates IOTA `SmartAccount`s authenticated by SLH-DSA signatures over the transaction digest, and migrates existing (e.g. claimed Ed25519) smart accounts to FIPS 205.
+2. **Rust CLI** (`cli/`) — An off-chain tool for generating keypairs, signing transaction digests and creating key proofs.
+3. **Helper scripts** — Shell scripts that deploy the package, create or migrate accounts and send transactions with the `iota` CLI.
+
+### Status and limitations
+
+> **Accounts using these authenticators can't currently send transactions on devnet.**
+> Verifying an SLH-DSA signature in Move costs far more than the gas an authenticator may use.
+> On devnet, `max_auth_gas` is 1,000,000 nanos (0.001 IOTA), and a larger gas budget doesn't raise it.
+> One SLH-DSA-SHA2-128s verification costs about 0.87 IOTA (measured on devnet).
+> A transaction signed with FIPS 205 is therefore rejected with "the Move authenticators ran out of `max_auth_gas`".
+>
+> This needs either a native SLH-DSA verification function in the IOTA framework or a much higher `max_auth_gas`. Until then, use a localnet with a raised `max_auth_gas`.
+> **Don't migrate an account you care about on a public network.** After the migration it can no longer authenticate.
+
+Requirements:
+
+- An `iota` CLI built for protocol version 42 or later (1.38.0-alpha or later). Older CLIs don't include `iota::smart_account`.
+- A network with `enable_smart_accounts` (and, for claiming existing addresses, `enable_claim_account_transaction`) turned on. Currently that's devnet and localnet only.
+- For publishing with recent CLIs, a `grpc` URL configured for the environment in `client.yaml` (devnet: `https://grpc.devnet.iota.cafe:443`).
 
 ### Supported Parameter Sets
 
 | Parameter Set | Signature Size | Description |
 |---|---|---|
-| SLH-DSA-SHA2-128s | 7,856 bytes | Smaller signatures, more computation |
-| SLH-DSA-SHA2-128f | 17,088 bytes | Larger signatures, faster verification |
+| SLH-DSA-SHA2-128s | 7,856 bytes | Smaller signatures, slower signing |
+| SLH-DSA-SHA2-128f | 17,088 bytes | Larger signatures, faster signing (verification is not cheaper) |
 
 Both use 32-byte public keys and SHA2-based hashing.
 
@@ -36,7 +54,7 @@ iota move test -i 100000000000   # SLH-DSA verification in Move needs a high gas
 
 Accounts are IOTA [`SmartAccount`](https://github.com/iotaledger/iota/blob/develop/crates/iota-framework/packages/iota-framework/sources/account_abstraction/smart_account.move) objects (`iota::smart_account::SmartAccount`) configured with one of this module's authenticators. The owner's FIPS 205 public key is stored on the account as a dynamic field.
 
-> Smart accounts require the `enable_smart_accounts` protocol feature (protocol version 42+, currently enabled on devnet/localnet only).
+> Smart accounts require the `enable_smart_accounts` protocol feature (protocol version 42+, currently enabled on devnet and localnet only). See [Status and limitations](#status-and-limitations).
 
 #### Structs
 
@@ -85,7 +103,11 @@ Move a `SmartAccount` that uses the built-in authenticator to FIPS 205 while kee
 
 The transaction must be sent by the account itself, authenticated with its current built-in key. The key proof is bound to the account but not to a network or transaction. Replaying it can only attach the same key to the same account, so this is harmless.
 
-`./migrate_account.sh <128s|128f> <claimed-address>` runs the whole flow with the `iota` CLI. It needs the address's Ed25519 key in the local keystore. The claim itself has to be done beforehand with the SDK, because the CLI has no `ClaimAccount` command yet.
+`./migrate_account.sh <128s|128f> <claimed-address>` runs the whole flow with the `iota` CLI (see [Helper scripts](#helper-scripts)). It needs the address's Ed25519 key in the local keystore.
+
+The address must already be claimed. A `ClaimAccount` transaction turns an existing address into a shared `SmartAccount` at the same address, using the built-in authenticator and the address's key. The `iota` CLI (as of 1.38.0-alpha) has no command for this, so build it with the Rust SDK (`iota-sdk-types` 1.1.0 with the `unstable` feature). Use `TransactionKind::new_claim_account(ClaimAccountTransaction::new_smart_account(SmartAccountClaim { public_key_scheme, public_key_raw_bytes }))`, sent by the address being claimed. Then sign it with `iota keytool sign` and submit it with `iota client execute-signed-tx`.
+
+> **Gas:** the migration verifies the key proof on-chain, which costs about 0.87 IOTA of computation for 128s. More importantly, check [Status and limitations](#status-and-limitations) first: on networks where `max_auth_gas` is too low, the migrated account can't authenticate afterwards.
 
 #### Authenticators
 
@@ -96,6 +118,20 @@ The transaction must be sent by the account itself, authenticated with its curre
   Verifies an SLH-DSA-SHA2-128f signature over the transaction digest (`ctx.digest()`), using the account address as the FIPS 205 context string. The signature is split into `sig_r_fors` (3,712 bytes) and `sig_ht` (13,376 bytes) to fit the auth-call-arg size limit.
 
 Both authenticator functions are marked with `#[authenticator]` and abort with a descriptive error if verification fails. The account address is used as the FIPS 205 context string for domain separation, which binds each signature to a specific account and prevents cross-account replay attacks.
+
+### Tests
+
+`tests/fips205_authenticator_tests.move` covers the following:
+
+- claiming an address (with the framework's `claim_account_v1_for_testing`) and migrating it to FIPS 205;
+- migration aborting for a wrong sender, an already-migrated account or a malformed key;
+- verifying key proofs generated by `fips205-cli prove` (including rejection for another account or key).
+
+The fixtures contain a real 128s key proof, so changing the key-proof message requires regenerating them.
+
+```bash
+iota move test -i 100000000000
+```
 
 ### Usage
 
@@ -208,7 +244,23 @@ SIG=$(fips205-cli sign -d 0x<tx-digest> -s ./keys/secret_key.bin -a $ACCOUNT_ADD
 fips205-cli verify -d 0x<tx-digest> --signature "$SIG" -k ./keys/public_key.bin -a $ACCOUNT_ADDR
 ```
 
-The hex-encoded public key from `keygen` is what you pass as `public_key` when calling `fips205_authenticator::create` on-chain. The hex-encoded signature from `sign` is what you provide as the `signature` argument in the authenticator transaction.
+The hex-encoded public key from `keygen` is what you pass as `public_key` when calling `fips205_authenticator::create` on-chain. The hex-encoded signature from `sign` is the authenticator's call argument: `signature` for 128s, or `sig_r_fors` and `sig_ht` (the two output lines) for 128f.
+
+## Helper Scripts
+
+The scripts use the `iota` CLI on your active environment and read `PACKAGE_ID` and `METADATA_ID` from `.env`.
+
+| Script | Description |
+|---|---|
+| `deploy.sh` | Builds and publishes the package and writes `.env`. Edit `FUNDING_ADDRESS` first. |
+| `create_account.sh [128s\|128f]` | Generates a keypair in `keys/<param>/`, creates a new FIPS 205 `SmartAccount` and requests faucet funds for it. |
+| `migrate_account.sh <128s\|128f> <claimed-address>` | Migrates a claimed Ed25519 `SmartAccount` to FIPS 205, keeping its address. It refuses to overwrite existing keys. |
+| `transfer_128s.sh <recipient> <amount>` | Sends IOTA from the 128s account, signing with SLH-DSA-SHA2-128s. |
+| `transfer_128f.sh <recipient> <amount>` | Same for 128f, passing the signature as two arguments. |
+
+`migrate_account.sh` and the transfer scripts honor `KEY_DIR` to use a key directory other than `keys/<param>/`, for example `KEY_DIR=keys/128s-migrated ./transfer_128s.sh 0x... 1000`.
+
+Transactions from smart accounts carry a `MoveAuthenticator` instead of a plain signature. The scripts build it with `iota client sign --auth-call-args <args>` and submit it with `iota client execute-signed-tx`. Unlike `iota client serialized-tx --auth-call-args`, this also works for claimed addresses whose key is still stored as a plain key pair in the keystore.
 
 ## Compatibility
 
