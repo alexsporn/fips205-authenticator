@@ -1,18 +1,22 @@
 // Copyright (c) 2025 IOTA Stiftung
 // SPDX-License-Identifier: Apache-2.0
 
-/// This module implements an IOTA Abstract Account authenticator using FIPS 205 (SLH-DSA)
+/// This module implements an IOTA `SmartAccount` authenticator using FIPS 205 (SLH-DSA)
 /// post-quantum digital signatures for transaction authentication.
+///
+/// Accounts are `iota::smart_account::SmartAccount` objects; the owner's FIPS 205 public key
+/// is stored as a dynamic field under `PublicKeyFieldName`.
 ///
 /// It supports two parameter sets:
 /// - SLH-DSA-SHA2-128s (small signatures, 7,856 bytes)
 /// - SLH-DSA-SHA2-128f (fast verification, 17,088 bytes)
 module fips205_authenticator::fips205_authenticator;
 
-use iota::account;
-use iota::authenticator_function;
-use iota::dynamic_field as df;
+use iota::authenticator_function::{Self, AuthenticatorFunctionRefV1};
 use iota::package_metadata::PackageMetadataV1;
+use iota::public_key::PublicKey;
+use iota::smart_account::{Self, SmartAccount};
+use iota::smart_account_builtin_authenticator;
 use std::ascii;
 
 use fips205::slh_dsa_sha2_128s;
@@ -39,20 +43,31 @@ const EInvalidSigRForsLength: vector<u8> =
 #[error(code = 6)]
 const EInvalidSigHtLength: vector<u8> =
     b"sig_ht must be exactly 13,376 bytes (hypertree signature).";
+#[error(code = 7)]
+const EInvalidKeyProof: vector<u8> =
+    b"The key proof is not a valid FIPS 205 signature by the public key for this account.";
+
+// === Constants ===
+
+const MODULE_NAME: vector<u8> = b"fips205_authenticator";
+const AUTHENTICATE_SLH_DSA_SHA2_128S: vector<u8> = b"authenticate_slh_dsa_sha2_128s";
+const AUTHENTICATE_SLH_DSA_SHA2_128F: vector<u8> = b"authenticate_slh_dsa_sha2_128f";
+
+/// The message a key holder signs, with the account address as the FIPS 205 context string,
+/// to prove possession of the private key before it is attached to an existing account.
+/// It is not 32 bytes long, so it can never be mistaken for a transaction digest.
+const KEY_PROOF_MESSAGE: vector<u8> = b"fips205_authenticator::key_proof::v1";
 
 // === Structs ===
 
-/// The abstract account object that holds the owner's public key as a dynamic field.
-public struct Fips205Account has key {
-    id: UID,
-}
-
-/// A dynamic field name for the account owner's FIPS 205 public key.
+/// A dynamic field name for the account owner's FIPS 205 public key,
+/// stored on the `SmartAccount`.
 public struct PublicKeyFieldName has copy, drop, store {}
 
 // === Public Functions ===
 
-/// Create a new FIPS 205 abstract account with the given authenticator function and public key.
+/// Create a new FIPS 205 `SmartAccount` with the given authenticator function and public key.
+/// The key must be exactly 32 bytes (pk_seed || pk_root).
 public fun create(
     public_key: vector<u8>,
     package_metadata: &PackageMetadataV1,
@@ -60,24 +75,20 @@ public fun create(
     function_name: ascii::String,
     ctx: &mut TxContext,
 ): address {
-    let authenticator = authenticator_function::create_auth_function_ref_v1<Fips205Account>(
+    assert_public_key_length(&public_key);
+
+    let authenticator = authenticator_function::create_auth_function_ref_v1<SmartAccount>(
         package_metadata,
         module_name,
         function_name,
     );
 
-    let mut account = Fips205Account { id: object::new(ctx) };
-
-    attach_public_key(&mut account.id, public_key);
-
-    let account_address = object::id_address(&account);
-
-    account::create_account_v1(account, authenticator);
-
-    account_address
+    smart_account::builder_v1(authenticator, ctx)
+        .with_field(PublicKeyFieldName {}, public_key)
+        .build_v1()
 }
 
-/// Create a new FIPS 205 abstract account with the SLH-DSA-SHA2-128s authenticator and the given public key.
+/// Create a new FIPS 205 `SmartAccount` with the SLH-DSA-SHA2-128s authenticator and the given public key.
 public entry fun create_slh_dsa_sha2_128s(
     public_key: vector<u8>,
     package_metadata: &PackageMetadataV1,
@@ -86,13 +97,13 @@ public entry fun create_slh_dsa_sha2_128s(
     create(
         public_key,
         package_metadata,
-        ascii::string(b"fips205_authenticator"),
-        ascii::string(b"authenticate_slh_dsa_sha2_128s"),
+        ascii::string(MODULE_NAME),
+        ascii::string(AUTHENTICATE_SLH_DSA_SHA2_128S),
         ctx,
     )
 }
 
-/// Create a new FIPS 205 abstract account with the SLH-DSA-SHA2-128f authenticator and the given public key.
+/// Create a new FIPS 205 `SmartAccount` with the SLH-DSA-SHA2-128f authenticator and the given public key.
 public entry fun create_slh_dsa_sha2_128f(
     public_key: vector<u8>,
     package_metadata: &PackageMetadataV1,
@@ -101,51 +112,124 @@ public entry fun create_slh_dsa_sha2_128f(
     create(
         public_key,
         package_metadata,
-        ascii::string(b"fips205_authenticator"),
-        ascii::string(b"authenticate_slh_dsa_sha2_128f"),
+        ascii::string(MODULE_NAME),
+        ascii::string(AUTHENTICATE_SLH_DSA_SHA2_128F),
         ctx,
     )
 }
 
+// === Migration from the built-in authenticator ===
+//
+// A `SmartAccount` created by `ClaimAccount` (or `smart_account_builtin_authenticator::builder_v1`)
+// is backed by the built-in authenticator and a standard IOTA key (e.g. Ed25519). These functions
+// move such an account to FIPS 205 in a single call, keeping its address:
+//
+// 1. verify `key_proof`, a FIPS 205 signature over `KEY_PROOF_MESSAGE` with the account address as
+//    context, so a key whose private half the caller doesn't hold can't lock the account;
+// 2. attach the FIPS 205 public key;
+// 3. rotate to the FIPS 205 authenticator, which detaches the built-in key.
+//
+// The transaction must be sent by the account itself, authenticated with its current built-in key.
+
+/// Migrate a built-in-authenticator `SmartAccount` to the SLH-DSA-SHA2-128s authenticator.
+/// Returns the detached built-in public key.
+public fun migrate_from_builtin_slh_dsa_sha2_128s(
+    account: &mut SmartAccount,
+    public_key: vector<u8>,
+    key_proof: vector<u8>,
+    package_metadata: &PackageMetadataV1,
+    ctx: &TxContext,
+): PublicKey {
+    assert_public_key_length(&public_key);
+    assert!(
+        verify_key_proof_slh_dsa_sha2_128s(account.account_address(), &public_key, &key_proof),
+        EInvalidKeyProof,
+    );
+
+    let authenticator = authenticator_ref(package_metadata, AUTHENTICATE_SLH_DSA_SHA2_128S);
+    migrate_from_builtin(account, public_key, authenticator, ctx)
+}
+
+/// Migrate a built-in-authenticator `SmartAccount` to the SLH-DSA-SHA2-128f authenticator.
+/// Returns the detached built-in public key.
+///
+/// The 17,088-byte key proof is split like the authenticator's signature:
+/// `key_proof_r_fors` (3,712 bytes) and `key_proof_ht` (13,376 bytes).
+public fun migrate_from_builtin_slh_dsa_sha2_128f(
+    account: &mut SmartAccount,
+    public_key: vector<u8>,
+    key_proof_r_fors: vector<u8>,
+    key_proof_ht: vector<u8>,
+    package_metadata: &PackageMetadataV1,
+    ctx: &TxContext,
+): PublicKey {
+    assert_public_key_length(&public_key);
+    assert!(
+        key_proof_r_fors.length() == slh_dsa_sha2_128f::sig_r_fors_len(),
+        EInvalidSigRForsLength,
+    );
+    assert!(key_proof_ht.length() == slh_dsa_sha2_128f::sig_ht_len(), EInvalidSigHtLength);
+    assert!(
+        verify_key_proof_slh_dsa_sha2_128f(
+            account.account_address(),
+            &public_key,
+            &key_proof_r_fors,
+            &key_proof_ht,
+        ),
+        EInvalidKeyProof,
+    );
+
+    let authenticator = authenticator_ref(package_metadata, AUTHENTICATE_SLH_DSA_SHA2_128F);
+    migrate_from_builtin(account, public_key, authenticator, ctx)
+}
+
 // === Public Key Management ===
+//
+// These functions use the `SmartAccount` admin API, which aborts unless the
+// transaction sender is the account itself.
 
-/// Attach public key data to the account with the provided `public_key`.
+/// Attach a FIPS 205 public key to the account.
 /// The key must be exactly 32 bytes (pk_seed || pk_root).
-public fun attach_public_key(account_id: &mut UID, public_key: vector<u8>) {
-    assert!(!has_public_key(account_id), EPublicKeyAlreadyAttached);
-    assert!(public_key.length() == slh_dsa_sha2_128s::pk_len(), EInvalidPublicKeyLength);
+public fun attach_public_key(account: &mut SmartAccount, public_key: vector<u8>, ctx: &TxContext) {
+    assert!(!has_public_key(account), EPublicKeyAlreadyAttached);
+    assert_public_key_length(&public_key);
 
-    df::add(account_id, PublicKeyFieldName {}, public_key)
+    account.add_field(PublicKeyFieldName {}, public_key, ctx)
 }
 
-/// Update the public key attached to the account.
+/// Replace the FIPS 205 public key attached to the account and return the previous one.
 /// The new key must be exactly 32 bytes (pk_seed || pk_root).
-public fun rotate_public_key(account_id: &mut UID, public_key: vector<u8>): vector<u8> {
-    assert!(has_public_key(account_id), EPublicKeyMissing);
-    assert!(public_key.length() == slh_dsa_sha2_128s::pk_len(), EInvalidPublicKeyLength);
+public fun rotate_public_key(
+    account: &mut SmartAccount,
+    public_key: vector<u8>,
+    ctx: &TxContext,
+): vector<u8> {
+    assert!(has_public_key(account), EPublicKeyMissing);
+    assert_public_key_length(&public_key);
 
-    let prev_public_key = df::remove(account_id, PublicKeyFieldName {});
-    df::add(account_id, PublicKeyFieldName {}, public_key);
-    prev_public_key
+    account.rotate_field(PublicKeyFieldName {}, public_key, ctx)
 }
 
-/// Detach public key data from the account.
-public fun detach_public_key(account_id: &mut UID): vector<u8> {
-    assert!(has_public_key(account_id), EPublicKeyMissing);
+/// Detach the FIPS 205 public key from the account and return it.
+///
+/// Rotate the account to a different authenticator first, otherwise the
+/// account can no longer authenticate.
+public fun detach_public_key(account: &mut SmartAccount, ctx: &TxContext): vector<u8> {
+    assert!(has_public_key(account), EPublicKeyMissing);
 
-    df::remove(account_id, PublicKeyFieldName {})
+    account.remove_field(PublicKeyFieldName {}, ctx)
 }
 
 // === View Functions ===
 
-/// An utility function to check if the account has a public key set.
-public fun has_public_key(account_id: &UID): bool {
-    df::exists_(account_id, PublicKeyFieldName {})
+/// Check if the account has a FIPS 205 public key attached.
+public fun has_public_key(account: &SmartAccount): bool {
+    account.has_field(PublicKeyFieldName {})
 }
 
-/// An utility function to borrow the account-related public key.
-public fun borrow_public_key(account_id: &UID): &vector<u8> {
-    df::borrow(account_id, PublicKeyFieldName {})
+/// Borrow the account's FIPS 205 public key.
+public fun borrow_public_key(account: &SmartAccount): &vector<u8> {
+    account.borrow_field(PublicKeyFieldName {})
 }
 
 // === Authenticators ===
@@ -157,18 +241,18 @@ public fun borrow_public_key(account_id: &UID): &vector<u8> {
 /// This binds signatures to a specific account, preventing cross-account replay.
 #[authenticator]
 public fun authenticate_slh_dsa_sha2_128s(
-    account: &Fips205Account,
+    account: &SmartAccount,
     signature: vector<u8>,
     _auth_ctx: &AuthContext,
     ctx: &TxContext,
 ) {
-    assert!(has_public_key(&account.id), EPublicKeyMissing);
+    assert!(has_public_key(account), EPublicKeyMissing);
     assert!(
         slh_dsa_sha2_128s::verify_with_context(
             ctx.digest(),
             &signature,
-            borrow_public_key(&account.id),
-            &account.id.to_address().to_bytes(),
+            borrow_public_key(account),
+            &account.account_address().to_bytes(),
         ),
         ESlhDsaSha2128sVerificationFailed,
     );
@@ -186,13 +270,13 @@ public fun authenticate_slh_dsa_sha2_128s(
 /// - `sig_ht`: hypertree signature = 13,376 bytes
 #[authenticator]
 public fun authenticate_slh_dsa_sha2_128f(
-    account: &Fips205Account,
+    account: &SmartAccount,
     sig_r_fors: vector<u8>,
     sig_ht: vector<u8>,
     _auth_ctx: &AuthContext,
     ctx: &TxContext,
 ) {
-    assert!(has_public_key(&account.id), EPublicKeyMissing);
+    assert!(has_public_key(account), EPublicKeyMissing);
     assert!(sig_r_fors.length() == slh_dsa_sha2_128f::sig_r_fors_len(), EInvalidSigRForsLength);
     assert!(sig_ht.length() == slh_dsa_sha2_128f::sig_ht_len(), EInvalidSigHtLength);
     assert!(
@@ -200,9 +284,84 @@ public fun authenticate_slh_dsa_sha2_128f(
             ctx.digest(),
             &sig_r_fors,
             &sig_ht,
-            borrow_public_key(&account.id),
-            &account.id.to_address().to_bytes(),
+            borrow_public_key(account),
+            &account.account_address().to_bytes(),
         ),
         ESlhDsaSha2128fVerificationFailed,
     );
+}
+
+// === Package Functions ===
+
+/// Attach `public_key` and rotate from the built-in authenticator to `authenticator`,
+/// returning the detached built-in public key. The key proof must already be verified.
+///
+/// Aborts if the transaction sender is not the account, if a FIPS 205 key is already attached,
+/// or if the account's authenticator is not the built-in one.
+public(package) fun migrate_from_builtin(
+    account: &mut SmartAccount,
+    public_key: vector<u8>,
+    authenticator: AuthenticatorFunctionRefV1<SmartAccount>,
+    ctx: &TxContext,
+): PublicKey {
+    attach_public_key(account, public_key, ctx);
+    smart_account_builtin_authenticator::rotate_to_custom_authenticator_v1(
+        account,
+        authenticator,
+        ctx,
+    )
+}
+
+/// Whether `key_proof` is an SLH-DSA-SHA2-128s signature by `public_key` over
+/// `KEY_PROOF_MESSAGE`, with `account` as the FIPS 205 context string.
+public(package) fun verify_key_proof_slh_dsa_sha2_128s(
+    account: address,
+    public_key: &vector<u8>,
+    key_proof: &vector<u8>,
+): bool {
+    slh_dsa_sha2_128s::verify_with_context(
+        &key_proof_message(),
+        key_proof,
+        public_key,
+        &account.to_bytes(),
+    )
+}
+
+/// Whether the split `key_proof_r_fors || key_proof_ht` is an SLH-DSA-SHA2-128f signature by
+/// `public_key` over `KEY_PROOF_MESSAGE`, with `account` as the FIPS 205 context string.
+public(package) fun verify_key_proof_slh_dsa_sha2_128f(
+    account: address,
+    public_key: &vector<u8>,
+    key_proof_r_fors: &vector<u8>,
+    key_proof_ht: &vector<u8>,
+): bool {
+    slh_dsa_sha2_128f::verify_with_context_split(
+        &key_proof_message(),
+        key_proof_r_fors,
+        key_proof_ht,
+        public_key,
+        &account.to_bytes(),
+    )
+}
+
+/// The message signed by a key proof.
+public(package) fun key_proof_message(): vector<u8> {
+    KEY_PROOF_MESSAGE
+}
+
+// === Private Functions ===
+
+fun authenticator_ref(
+    package_metadata: &PackageMetadataV1,
+    function_name: vector<u8>,
+): AuthenticatorFunctionRefV1<SmartAccount> {
+    authenticator_function::create_auth_function_ref_v1<SmartAccount>(
+        package_metadata,
+        ascii::string(MODULE_NAME),
+        ascii::string(function_name),
+    )
+}
+
+fun assert_public_key_length(public_key: &vector<u8>) {
+    assert!(public_key.length() == slh_dsa_sha2_128s::pk_len(), EInvalidPublicKeyLength);
 }

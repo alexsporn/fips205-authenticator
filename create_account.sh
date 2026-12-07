@@ -40,7 +40,7 @@ if [ -z "${PK_HEX:-}" ]; then
 fi
 
 echo ""
-echo "Creating FIPS 205 abstract account on IOTA..."
+echo "Creating FIPS 205 smart account on IOTA..."
 echo "  Package:  $PACKAGE_ID"
 echo "  Metadata: $METADATA_ID"
 echo "  Param:    $PARAM"
@@ -55,8 +55,8 @@ CREATE_OUTPUT=$(iota client call \
     --json)
 echo "$CREATE_OUTPUT" | jq .
 
-# Extract the created account address (the Fips205Account object)
-ACCOUNT_ADDRESS=$(echo "$CREATE_OUTPUT" | jq -r '[.objectChanges[] | select(.objectType | test("fips205_authenticator::Fips205Account")) | select(.owner.Shared)] | first | .objectId')
+# Extract the created account address (the SmartAccount object)
+ACCOUNT_ADDRESS=$(echo "$CREATE_OUTPUT" | jq -r '[.objectChanges[] | select(.objectType | test("::smart_account::SmartAccount$")) | select(.owner.Shared)] | first | .objectId')
 
 if [ -z "$ACCOUNT_ADDRESS" ] || [ "$ACCOUNT_ADDRESS" = "null" ]; then
     echo "ERROR: Failed to extract account address from create output"

@@ -43,6 +43,21 @@ enum Commands {
         #[arg(short, long, default_value = "128s")]
         param: String,
     },
+    /// Create a key proof: a signature proving possession of the secret key, required to
+    /// migrate an existing (e.g. claimed Ed25519) SmartAccount to FIPS 205
+    Prove {
+        /// Path to the secret key file
+        #[arg(short, long)]
+        secret_key: PathBuf,
+
+        /// Hex-encoded address (32 bytes) of the account the key will be attached to
+        #[arg(short, long)]
+        address: String,
+
+        /// Parameter set: "128s" or "128f"
+        #[arg(short, long, default_value = "128s")]
+        param: String,
+    },
     /// Verify a signature against a transaction digest
     Verify {
         /// Hex-encoded transaction digest (32 bytes)
@@ -77,7 +92,15 @@ fn main() {
             secret_key,
             address,
             param,
-        } => sign(&digest, &secret_key, &address, &param),
+        } => {
+            let digest = parse_hex_32(&digest, "digest");
+            sign(&digest, &secret_key, &address, &param)
+        }
+        Commands::Prove {
+            secret_key,
+            address,
+            param,
+        } => sign(KEY_PROOF_MESSAGE, &secret_key, &address, &param),
         Commands::Verify {
             digest,
             signature,
@@ -136,8 +159,13 @@ fn parse_hex_32(hex_str: &str, label: &str) -> [u8; 32] {
 /// This is the natural FORS/HT boundary used by the on-chain split signature API.
 const SIG_R_FORS_LEN_128F: usize = 3712;
 
-fn sign(digest_hex: &str, sk_path: &PathBuf, address_hex: &str, param: &str) {
-    let digest = parse_hex_32(digest_hex, "digest");
+/// Message signed by a key proof, with the account address as context.
+/// Must match `KEY_PROOF_MESSAGE` in `sources/fips205_authenticator.move`.
+const KEY_PROOF_MESSAGE: &[u8] = b"fips205_authenticator::key_proof::v1";
+
+/// Sign `message` with the account address as FIPS 205 context. 128s signatures are printed
+/// on one line; 128f signatures are printed as two lines split at the FORS/HT boundary.
+fn sign(message: &[u8], sk_path: &PathBuf, address_hex: &str, param: &str) {
     let context = parse_hex_32(address_hex, "address");
     let sk_bytes = fs::read(sk_path).expect("Failed to read secret key file");
 
@@ -147,7 +175,7 @@ fn sign(digest_hex: &str, sk_path: &PathBuf, address_hex: &str, param: &str) {
                 sk_bytes.as_slice().try_into().expect("Invalid secret key length"),
             )
             .expect("Invalid secret key");
-            let sig = sk.try_sign(&digest, &context, false).expect("Signing failed");
+            let sig = sk.try_sign(message, &context, false).expect("Signing failed");
             // 128s fits in a single arg — output one line
             println!("{}", hex::encode(sig));
         }
@@ -156,7 +184,7 @@ fn sign(digest_hex: &str, sk_path: &PathBuf, address_hex: &str, param: &str) {
                 sk_bytes.as_slice().try_into().expect("Invalid secret key length"),
             )
             .expect("Invalid secret key");
-            let sig = sk.try_sign(&digest, &context, false).expect("Signing failed");
+            let sig = sk.try_sign(message, &context, false).expect("Signing failed");
             // 128f exceeds the 16K arg limit — output two lines split at the FORS/HT boundary
             let (sig_r_fors, sig_ht) = sig.split_at(SIG_R_FORS_LEN_128F);
             println!("{}", hex::encode(sig_r_fors));

@@ -7,7 +7,7 @@ set -euo pipefail
 
 # === Configuration ===
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-KEY_DIR="$SCRIPT_DIR/keys/128f"
+KEY_DIR="${KEY_DIR:-$SCRIPT_DIR/keys/128f}"
 GAS_BUDGET="3000000000"
 CLI="$SCRIPT_DIR/cli/target/release/fips205-cli"
 SECRET_KEY="$KEY_DIR/secret_key.bin"
@@ -84,5 +84,8 @@ echo "Verifying signature locally..."
 # === Attach auth args to the existing unsigned TX and execute ===
 echo ""
 echo "Executing transaction..."
-iota client serialized-tx "$UNSIGNED_TX_BYTES" \
-    --auth-call-args "0x$SIG_R_FORS_HEX" "0x$SIG_HT_HEX"
+# `iota client sign --auth-call-args` builds the MoveAuthenticator signature for any address,
+# including claimed accounts still stored as key pairs (which `serialized-tx` rejects).
+MOVE_AUTH_SIG=$(iota client sign --address "$ABSTRACT_ACCOUNT" --data "$UNSIGNED_TX_BYTES" \
+    --auth-call-args "0x$SIG_R_FORS_HEX" "0x$SIG_HT_HEX" --json | jq -r '.iotaSignature')
+iota client execute-signed-tx --tx-bytes "$UNSIGNED_TX_BYTES" --signatures "$MOVE_AUTH_SIG"
