@@ -15,7 +15,7 @@ This project provides:
 > **Accounts using these authenticators can't currently send transactions on devnet.**
 > Verifying an SLH-DSA signature in Move costs far more than the gas an authenticator may use.
 > On devnet, `max_auth_gas` is 1,000,000 nanos (0.001 IOTA), and a larger gas budget doesn't raise it.
-> One SLH-DSA-SHA2-128s verification costs about 0.87 IOTA (measured on devnet).
+> One SLH-DSA-SHA2-128s verification costs about 0.18 IOTA (measured on devnet), roughly 180 times that limit, even though [fips205-move](https://github.com/alexsporn/fips205-move) is heavily optimized for gas.
 > A transaction signed with FIPS 205 is therefore rejected with "the Move authenticators ran out of `max_auth_gas`".
 >
 > This needs either a native SLH-DSA verification function in the IOTA framework or a much higher `max_auth_gas`. Until then, use a localnet with a raised `max_auth_gas`.
@@ -107,7 +107,7 @@ The transaction must be sent by the account itself, authenticated with its curre
 
 The address must already be claimed. A `ClaimAccount` transaction turns an existing address into a shared `SmartAccount` at the same address, using the built-in authenticator and the address's key. The `iota` CLI (as of 1.38.0-alpha) has no command for this, so build it with the Rust SDK (`iota-sdk-types` 1.1.0 with the `unstable` feature). Use `TransactionKind::new_claim_account(ClaimAccountTransaction::new_smart_account(SmartAccountClaim { public_key_scheme, public_key_raw_bytes }))`, sent by the address being claimed. Then sign it with `iota keytool sign` and submit it with `iota client execute-signed-tx`.
 
-> **Gas:** the migration verifies the key proof on-chain, which costs about 0.87 IOTA of computation for 128s. More importantly, check [Status and limitations](#status-and-limitations) first: on networks where `max_auth_gas` is too low, the migrated account can't authenticate afterwards.
+> **Gas:** the migration verifies the key proof on-chain, which costs about 0.18 IOTA of computation for 128s. More importantly, check [Status and limitations](#status-and-limitations) first: on networks where `max_auth_gas` is too low, the migrated account can't authenticate afterwards.
 
 #### Authenticators
 
